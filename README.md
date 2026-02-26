@@ -42,7 +42,7 @@ make release    # Clean, build all, and package into a zip
 
 ## Credits
 
-Remo Dentato for his UTF-8 write-up
-@hops for his contributions
-@waffle for his optimized get32 routines
-CsP and friends for testing
+* Remo Dentato for his UTF-8 write-up
+* @hops for his contributions
+* #@waffle for his optimized get32 routines
+* CsP and friends for testing
