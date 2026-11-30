@@ -171,8 +171,9 @@ get32_exit:
 #endif
 
 static size_t min, max, lower, upper;
-static int enforce;
+static int enforce, words;
 static size_t *cpos, ccap;      /* byte offset of each character start */
+static size_t *wstart, *wend, *wcstart, *wcend, wcap;   /* -w words: bytes and characters */
 
 static void *grow(void *p, size_t n)
 {
@@ -200,11 +201,103 @@ static size_t charmap(const char *s, size_t bytes)
     return n;
 }
 
+/* Edge punctuation stripped from a -w window: ASCII, then curly quotes */
+static const char *const punct[] = {
+    ".", ",", "!", "?", ";", ":", "\"", "'",
+    "\xe2\x80\x9c", "\xe2\x80\x9d", "\xe2\x80\x98", "\xe2\x80\x99"
+};
+
+/* Whitespace between words: space, tab, U+00A0, U+3000 */
+static const char *const spaces[] = { " ", "\t", "\xc2\xa0", "\xe3\x80\x80" };
+
+/* Bytes of an entry of list[] at the start (end = 0) or the end (end = 1) of s[0..n), 0 if none */
+static size_t match_at(const char *const *list, size_t cnt, const char *s, size_t n, int end)
+{
+    for (size_t k = 0; k < cnt; k++) {
+        size_t l = strlen(list[k]);
+        if (l <= n && memcmp(end ? s + n - l : s, list[k], l) == 0) return l;
+    }
+    return 0;
+}
+
+#define SPACE_AT(s, n, end) match_at(spaces, sizeof(spaces) / sizeof(*spaces), s, n, end)
+#define PUNCT_AT(s, n, end) match_at(punct, sizeof(punct) / sizeof(*punct), s, n, end)
+
+static size_t u8count(const char *s, size_t n)
+{
+    size_t c = 0;
+    for (size_t i = 0; i < n; i++) c += (s[i] & 0xC0) != 0x80;
+    return c;
+}
+
+/* s[*a..*b) is s[0..n) without edge punctuation and whitespace */
+static void strip(const char *s, size_t n, size_t *a, size_t *b)
+{
+    size_t l;
+    for (*a = 0, *b = n; *a < *b && ((l = SPACE_AT(s + *a, *b - *a, 0)) || (l = PUNCT_AT(s + *a, *b - *a, 0))); ) *a += l;
+    while (*a < *b && ((l = SPACE_AT(s + *a, *b - *a, 1)) || (l = PUNCT_AT(s + *a, *b - *a, 1)))) *b -= l;
+}
+
+/* Characters in s[0..n) without edge punctuation and whitespace */
+static size_t core_len(const char *s, size_t n)
+{
+    size_t a, b;
+    strip(s, n, &a, &b);
+    return u8count(s + a, b - a);
+}
+
+/* Write a -w window of c characters and its form without edge punctuation, each when it fits min..max */
+static void word_out(const char *s, size_t n, size_t c)
+{
+    size_t a, b;
+
+    strip(s, n, &a, &b);
+    if (c >= min && c <= max) out(s, n);
+    if (a == 0 && b == n) return;
+    c = u8count(s + a, b - a);
+    if (c >= min && c <= max) out(s + a, b - a);
+}
+
+/* Every run of whole words of min..max characters in s[0..len), longest first from each word */
+static void word_windows(const char *s, size_t len)
+{
+    size_t nw = 0, i = 0, c = 0, w;
+
+    while (i < len) {
+        if ((w = SPACE_AT(s + i, len - i, 0))) { i += w; c++; continue; }
+        if (nw == wcap) {
+            wcap = wcap * 2 + 64;
+            wstart = grow(wstart, wcap * sizeof(*wstart));
+            wend = grow(wend, wcap * sizeof(*wend));
+            wcstart = grow(wcstart, wcap * sizeof(*wcstart));
+            wcend = grow(wcend, wcap * sizeof(*wcend));
+        }
+        wstart[nw] = i;
+        wcstart[nw] = c;
+        while (i < len && !SPACE_AT(s + i, len - i, 0)) c += (s[i++] & 0xC0) != 0x80;
+        wend[nw] = i;
+        wcend[nw++] = c;
+    }
+    for (size_t a = 0; a < nw; a++) {
+        size_t b = a;
+        if (core_len(s + wstart[a], wend[a] - wstart[a]) > max) continue;
+        while (b + 1 < nw && core_len(s + wstart[a], wend[b + 1] - wstart[a]) <= max) b++;
+        for (; wcend[b] - wcstart[a] >= min; b--) {
+            word_out(s + wstart[a], wend[b] - wstart[a], wcend[b] - wcstart[a]);
+            if (b == a) break;
+        }
+    }
+}
+
 /* Every window of min..max characters in s[0..bytes), longest first from each start */
 static void windows(const char *s, size_t bytes)
 {
     size_t n = charmap(s, bytes);
     if (enforce && n > upper) n = upper;
+    if (words) {
+        if (lower < n) word_windows(s + cpos[lower], cpos[n] - cpos[lower]);
+        return;
+    }
     for (size_t i = lower; i < n && n - i >= min; i++) {
         size_t k = n - i;
         if (k > max) k = max;
@@ -235,10 +328,12 @@ static int usage(const char *prog)
 {
     fprintf(stderr, "uslider %s\n", version);
     fprintf(stderr, "Create a sliding window of text from an stdin input with $HEX[] support\n\n");
-    fprintf(stderr, "Usage: %s [-p] <min> <max> [lower upper]\n\n", prog);
+    fprintf(stderr, "Usage: %s [-p] [-w] <min> <max> [lower upper]\n\n", prog);
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -p     Record mode: join each run of non-blank lines with a space,\n");
-    fprintf(stderr, "         and slide over the record (subtitles, scripts, wrapped text)\n\n");
+    fprintf(stderr, "         and slide over the record (subtitles, scripts, wrapped text)\n");
+    fprintf(stderr, "  -w     Word mode: windows start and end on words, and each is also\n");
+    fprintf(stderr, "         written without leading and trailing punctuation\n\n");
     fprintf(stderr, "Arguments:\n");
     fprintf(stderr, "  min    Minimum output substring length\n");
     fprintf(stderr, "  max    Maximum output substring length\n");
@@ -258,8 +353,9 @@ _setmode (_fileno (stdin), _O_BINARY);
     const char *prog = argv[0];
     int record = 0, opt;
 
-    while ((opt = getopt(argc, argv, "p")) != -1) {
+    while ((opt = getopt(argc, argv, "pw")) != -1) {
         if (opt == 'p') record = 1;
+        else if (opt == 'w') words = 1;
         else return usage(prog);
     }
     argc -= optind;
