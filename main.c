@@ -326,7 +326,7 @@ static void windows(const char *s, size_t bytes)
 static char ibuf[1 << 16];     /* input, read in blocks */
 static size_t ipos, ilen;
 
-/* Read one line of any length, NUL bytes included, into *b, without its \n or a \r before it,
+/* Read one line of any length into *b, without NUL bytes, without its \n or a \r before it,
    followed by 16 zero bytes for get32. Returns its length, or (size_t)-1 at EOF */
 static size_t readline(char **b, size_t *cap)
 {
@@ -357,6 +357,13 @@ static size_t readline(char **b, size_t *cap)
         }
     }
     if (!got) return (size_t)-1;
+    char *z = memchr(*b, '\0', n);     /* NUL bytes are dropped */
+    if (z) {
+        size_t j = (size_t)(z - *b);
+        for (size_t i = j; i < n; i++)
+            if ((*b)[i]) (*b)[j++] = (*b)[i];
+        n = j;
+    }
     if (n && (*b)[n - 1] == '\r') n--;
     memset(*b + n, 0, 17);
     return n;
