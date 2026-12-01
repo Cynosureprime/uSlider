@@ -7,13 +7,14 @@ A sliding window text generator that reads lines from stdin and outputs all subs
 ## Usage
 
 ```
-linux: cat file | uslider [-p] <min> <max> [lower] [upper]
-win: type file | uslider [-p] <min> <max> [lower] [upper]
+linux: cat file | uslider [-p] [-w] <min> <max> [lower] [upper]
+win: type file | uslider [-p] [-w] <min> <max> [lower] [upper]
 ```
 
 | Argument | Description |
 |----------|-------------|
 | `-p` | (Optional) Record mode: join each run of non-blank lines, then slide over the record |
+| `-w` | (Optional) Word mode: windows start and end on words |
 | `min` | Minimum output substring length |
 | `max` | Maximum output substring length |
 | `lower` | (Optional) Starting character position (1-based) |
@@ -46,6 +47,25 @@ uslider -p 8 20 < film.srt
 Use it for subtitles (.srt), screenplays, e-mail and other text wrapped for
 the screen or page. Do not use it for input with no blank lines, such as a
 chat log or a word list: the whole input becomes one record.
+
+## Word mode
+
+With `-w`, a window starts and ends on a word boundary. A word is a run of
+characters that are not whitespace, where whitespace is a space, a tab,
+U+00A0 (no-break space) or U+3000 (ideographic space). `min` and `max` still
+count characters, including the spaces inside the window. Each window is also
+written without its leading and trailing punctuation (`.,!?;:"'` and curly
+quotes), when that form differs; each form is written only when its length is
+within `min` to `max`. A word longer than `max` makes no window.
+
+```bash
+uslider -p -w 8 20 < script.txt
+```
+
+Word mode makes far fewer candidates than character windows, but finds only
+phrases that begin and end on a word. Use character windows for passwords cut
+from inside words, and for scripts written without spaces (Chinese, Japanese,
+Thai), where word mode does nothing useful.
 
 ## $HEX[] Support
 
