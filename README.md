@@ -18,7 +18,10 @@ win: type file | uslider [-p] [-w] <min> <max> [lower] [upper]
 | `min` | Minimum output substring length |
 | `max` | Maximum output substring length |
 | `lower` | (Optional) Starting character position (1-based) |
-| `upper` | (Optional) Ending character position |
+| `upper` | (Optional) Ending character position; without it, no upper limit |
+
+Lines can be of any length, and are never cut. A NUL byte is data like any
+other byte.
 
 ## Example
 
