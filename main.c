@@ -13,7 +13,7 @@
 
 #endif
 
-static char *version = "1.2";
+static char *version = "1.3";
 
 /* Nibble lookup: 0-9->0-9, a-f/A-F->10-15, else 16 (invalid) */
 static const unsigned char trhex[256] = {
@@ -183,10 +183,28 @@ static void *grow(void *p, size_t n)
     return p;
 }
 
+static char obuf[1 << 16];     /* output, written in blocks */
+static size_t olen;
+
+static void flush_out(void)
+{
+    fwrite(obuf, 1, olen, stdout);
+    olen = 0;
+}
+
 static void out(const char *s, size_t n)
 {
-    fwrite(s, 1, n, stdout);
-    putchar('\n');
+    if (olen + n + 1 > sizeof(obuf)) {
+        flush_out();
+        if (n + 1 > sizeof(obuf)) {
+            fwrite(s, 1, n, stdout);
+            putchar('\n');
+            return;
+        }
+    }
+    memcpy(obuf + olen, s, n);
+    olen += n;
+    obuf[olen++] = '\n';
 }
 
 /* Fill cpos[] with the start of each UTF-8 character in s[0..bytes); cpos[count] = bytes */
@@ -212,23 +230,43 @@ static void windows(const char *s, size_t bytes)
     }
 }
 
-/* Read one whole line of any length into *b, with 16 zero bytes after it for get32.
-   Returns its length, or (size_t)-1 at EOF */
+static char ibuf[1 << 16];     /* input, read in blocks */
+static size_t ipos, ilen;
+
+/* Read one line of any length, NUL bytes included, into *b, without its \n or a \r before it,
+   followed by 16 zero bytes for get32. Returns its length, or (size_t)-1 at EOF */
 static size_t readline(char **b, size_t *cap)
 {
     size_t n = 0;
     int got = 0;
+
     for (;;) {
-        if (*cap - n < BUFSIZ + 16) *b = grow(*b, *cap = *cap * 2 + BUFSIZ + 16);
-        size_t room = *cap - n - 16;
-        if (room > 1 << 30) room = 1 << 30;
-        if (!fgets(*b + n, (int)room, stdin)) break;
+        if (ipos == ilen) {
+            ipos = 0;
+            if (!(ilen = fread(ibuf, 1, sizeof(ibuf), stdin))) {
+                if (ferror(stdin)) {
+                    fprintf(stderr, "Error reading input\n");
+                    exit(1);
+                }
+                break;
+            }
+        }
         got = 1;
-        n += strlen(*b + n);
-        if (n && (*b)[n - 1] == '\n') break;
+        char *nl = memchr(ibuf + ipos, '\n', ilen - ipos);
+        size_t k = (nl ? (size_t)(nl - ibuf) : ilen) - ipos;
+        if (*cap < n + k + 17) *b = grow(*b, *cap = (n + k + 17) * 2);
+        memcpy(*b + n, ibuf + ipos, k);
+        n += k;
+        ipos += k;
+        if (nl) {
+            ipos++;
+            break;
+        }
     }
-    if (*b) memset(*b + n, 0, 16);
-    return got ? n : (size_t)-1;
+    if (!got) return (size_t)-1;
+    if (n && (*b)[n - 1] == '\r') n--;
+    memset(*b + n, 0, 17);
+    return n;
 }
 
 static int usage(const char *prog)
@@ -242,8 +280,8 @@ static int usage(const char *prog)
     fprintf(stderr, "Arguments:\n");
     fprintf(stderr, "  min    Minimum output substring length\n");
     fprintf(stderr, "  max    Maximum output substring length\n");
-    fprintf(stderr, "  lower  Starting character position (requires upper)\n");
-    fprintf(stderr, "  upper  Ending character position\n\n");
+    fprintf(stderr, "  lower  Starting character position (1-based)\n");
+    fprintf(stderr, "  upper  Ending character position; without it, no upper limit\n\n");
     fprintf(stderr, "Example:\n");
     fprintf(stderr, "  cat wordlist.txt | %s 2 10\n", prog);
     return -1;
@@ -296,71 +334,34 @@ _setmode (_fileno (stdin), _O_BINARY);
         lower--;
     }
 
-    if (record) {
-        char *ln = NULL, *rec = NULL, *hex = NULL;
-        size_t lcap = 0, rcap = 0, hcap = 0, rlen = 0, n, a;
+    char *ln = NULL, *rec = NULL, *hex = NULL;
+    size_t lcap = 0, rcap = 0, hcap = 0, rlen = 0, n, a;
 
-        while ((n = readline(&ln, &lcap)) != (size_t)-1) {
-            if (n && ln[n - 1] == '\n') n--;
-            if (n && ln[n - 1] == '\r') n--;
-            ln[n] = '\0';
-            if (n > 6 && memcmp(ln, "$HEX[", 5) == 0) {
-                if (hcap < n) hex = grow(hex, hcap = n);
-                int decoded = get32(ln + 5, (unsigned char *)hex, (int)(n - 6));
-                if (decoded <= 0) continue;
-                memcpy(ln, hex, decoded);
-                n = (size_t)decoded;
-            }
-            for (a = 0; a < n && (ln[a] == ' ' || ln[a] == '\t'); a++) ;
-            while (n > a && (ln[n - 1] == ' ' || ln[n - 1] == '\t')) n--;
-            if (a == n) {               /* blank line ends the record */
-                windows(rec, rlen);
-                rlen = 0;
-                continue;
-            }
-            if (rcap < rlen + 1 + n - a) rec = grow(rec, rcap = (rlen + 1 + n - a) * 2);
-            if (rlen) rec[rlen++] = ' ';
-            memcpy(rec + rlen, ln + a, n - a);
-            rlen += n - a;
+    while ((n = readline(&ln, &lcap)) != (size_t)-1) {
+        if (n > 6 && memcmp(ln, "$HEX[", 5) == 0) {
+            if (hcap < n) hex = grow(hex, hcap = n);
+            int decoded = get32(ln + 5, (unsigned char *)hex, (int)(n - 6));
+            if (decoded <= 0) continue;
+            memcpy(ln, hex, decoded);
+            n = (size_t)decoded;
         }
-        windows(rec, rlen);
-        return 0;
+        if (!record) {
+            windows(ln, n);
+            continue;
+        }
+        for (a = 0; a < n && (ln[a] == ' ' || ln[a] == '\t'); a++) ;
+        while (n > a && (ln[n - 1] == ' ' || ln[n - 1] == '\t')) n--;
+        if (a == n) {               /* blank line ends the record */
+            windows(rec, rlen);
+            rlen = 0;
+            continue;
+        }
+        if (rcap < rlen + 1 + n - a) rec = grow(rec, rcap = (rlen + 1 + n - a) * 2);
+        if (rlen) rec[rlen++] = ' ';
+        memcpy(rec + rlen, ln + a, n - a);
+        rlen += n - a;
     }
-
-    char line_buf[BUFSIZ + 16];
-    char hex_buf[BUFSIZ];
-    char * p;
-    size_t line_bytes = 0;
-
-    memset(line_buf, 0, sizeof(line_buf));
-
-    while (fgets(line_buf, BUFSIZ, stdin) != NULL) {
-        line_bytes = strlen(line_buf);
-        if (line_bytes == 0) continue;
-
-        p = line_buf + line_bytes - 1;
-        if (*p == '\n') {
-            *p = '\0';
-            line_bytes--;
-        }
-
-        if ((p != line_buf) && (*--p == '\r')) {
-            *p = '\0';
-            line_bytes--;
-        }
-
-        if (line_bytes > 6 && memcmp(line_buf, "$HEX[", 5) == 0) {
-            int decoded = get32(line_buf + 5, (unsigned char *)hex_buf, (int)(line_bytes - 6));
-            if (decoded > 0) {
-                memcpy(line_buf, hex_buf, decoded + 1);
-                line_bytes = (size_t)decoded;
-                line_buf[decoded] = 0;
-            } else {
-                continue;
-            }
-        }
-
-        windows(line_buf, line_bytes);
-    }
+    if (record) windows(rec, rlen);
+    flush_out();
     return 0;
 }
