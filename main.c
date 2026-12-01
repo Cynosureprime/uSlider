@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <fcntl.h>
+#include <unistd.h>
 
 #ifndef NOTINTEL
 
@@ -12,7 +13,7 @@
 
 #endif
 
-static char *version = "1.2";
+static char *version = "1.3";
 
 /* Nibble lookup: 0-9->0-9, a-f/A-F->10-15, else 16 (invalid) */
 static const unsigned char trhex[256] = {
@@ -169,18 +170,150 @@ get32_exit:
 
 #endif
 
+static size_t min, max, lower, upper;
+static int enforce;
+static size_t *cpos, ccap;      /* byte offset of each character start */
 
-static inline size_t u8strlen(const char *s) {
-  size_t len=0;
-
-  while (*s) {
-    if ((*s & 0xC0) != 0x80) {
-        len++;
+static void *grow(void *p, size_t n)
+{
+    if (!(p = realloc(p, n))) {
+        fprintf(stderr, "Error, out of memory for a %zu-byte record\n", n);
+        exit(1);
     }
-    s++;
-  }
+    return p;
+}
 
-  return len;
+static char obuf[1 << 16];     /* output, written in blocks */
+static size_t olen;
+
+static void flush_out(void)
+{
+    fwrite(obuf, 1, olen, stdout);
+    olen = 0;
+}
+
+static void out(const char *s, size_t n)
+{
+    if (olen + n + 1 > sizeof(obuf)) {
+        flush_out();
+        if (n + 1 > sizeof(obuf)) {
+            fwrite(s, 1, n, stdout);
+            putchar('\n');
+            return;
+        }
+    }
+    memcpy(obuf + olen, s, n);
+    olen += n;
+    obuf[olen++] = '\n';
+}
+
+/* Fill cpos[] with the start of each UTF-8 character in s[0..bytes); cpos[count] = bytes */
+static size_t charmap(const char *s, size_t bytes)
+{
+    size_t n = 0;
+    if (ccap < bytes + 1) cpos = grow(cpos, (ccap = bytes + 1) * sizeof(*cpos));
+    for (size_t i = 0; i < bytes; i++)
+        if ((s[i] & 0xC0) != 0x80) cpos[n++] = i;
+    cpos[n] = bytes;
+    return n;
+}
+
+/* Every window of min..max characters in s[0..bytes), longest first from each start */
+static void windows(const char *s, size_t bytes)
+{
+    size_t n = charmap(s, bytes);
+    if (enforce && n > upper) n = upper;
+    for (size_t i = lower; i < n && n - i >= min; i++) {
+        size_t k = n - i;
+        if (k > max) k = max;
+        for (; k >= min; k--) out(s + cpos[i], cpos[i + k] - cpos[i]);
+    }
+}
+
+static char ibuf[1 << 16];     /* input, read in blocks */
+static size_t ipos, ilen;
+
+/* Read one line of any length into *b, without its end (\n or a NUL byte) or a \r before it,
+   followed by 16 zero bytes for get32. Returns its length, or (size_t)-1 at EOF */
+static size_t readline(char **b, size_t *cap)
+{
+    size_t n = 0;
+    int got = 0;
+
+    for (;;) {
+        if (ipos == ilen) {
+            ipos = 0;
+            if (!(ilen = fread(ibuf, 1, sizeof(ibuf), stdin))) {
+                if (ferror(stdin)) {
+                    fprintf(stderr, "Error reading input\n");
+                    exit(1);
+                }
+                break;
+            }
+        }
+        got = 1;
+        char *nl = memchr(ibuf + ipos, '\n', ilen - ipos);
+        char *z = memchr(ibuf + ipos, '\0', (nl ? (size_t)(nl - ibuf) : ilen) - ipos);
+        if (z) nl = z;              /* a NUL byte is read as a line break */
+        size_t k = (nl ? (size_t)(nl - ibuf) : ilen) - ipos;
+        if (*cap < n + k + 17) *b = grow(*b, *cap = (n + k + 17) * 2);
+        memcpy(*b + n, ibuf + ipos, k);
+        n += k;
+        ipos += k;
+        if (nl) {
+            ipos++;
+            break;
+        }
+    }
+    if (!got) return (size_t)-1;
+    if (n && (*b)[n - 1] == '\r') n--;
+    memset(*b + n, 0, 17);
+    return n;
+}
+
+static int record;             /* -p */
+static char *rec;              /* the record being joined */
+static size_t rcap, rlen;
+
+/* One input line: its windows, or (-p) part of the record, where a blank line ends the record */
+static void line(const char *s, size_t n)
+{
+    size_t a;
+
+    if (!record) {
+        windows(s, n);
+        return;
+    }
+    for (a = 0; a < n && (s[a] == ' ' || s[a] == '\t'); a++) ;
+    while (n > a && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
+    if (a == n) {
+        windows(rec, rlen);
+        rlen = 0;
+        return;
+    }
+    if (rcap < rlen + 1 + n - a) rec = grow(rec, rcap = (rlen + 1 + n - a) * 2);
+    if (rlen) rec[rlen++] = ' ';
+    memcpy(rec + rlen, s + a, n - a);
+    rlen += n - a;
+}
+
+static int usage(const char *prog)
+{
+    fprintf(stderr, "uslider %s\n", version);
+    fprintf(stderr, "Create a sliding window of text from an stdin input with $HEX[] support\n\n");
+    fprintf(stderr, "Usage: %s [-p] <min> <max> [lower upper]\n\n", prog);
+    fprintf(stderr, "Options:\n");
+    fprintf(stderr, "  -p     Record mode: join each run of non-blank lines with a space,\n");
+    fprintf(stderr, "         and slide over the record (subtitles, scripts, wrapped text)\n\n");
+    fprintf(stderr, "Arguments:\n");
+    fprintf(stderr, "  min    Minimum output substring length\n");
+    fprintf(stderr, "  max    Maximum output substring length\n");
+    fprintf(stderr, "  lower  Starting character position (1-based)\n");
+    fprintf(stderr, "  upper  Ending character position; without it, no upper limit\n\n");
+    fprintf(stderr, "A NUL byte is read as a line break.\n\n");
+    fprintf(stderr, "Example:\n");
+    fprintf(stderr, "  cat wordlist.txt | %s 2 10\n", prog);
+    return -1;
 }
 
 int main(int argc, char *argv[]) {
@@ -189,22 +322,20 @@ int main(int argc, char *argv[]) {
 _setmode (_fileno (stdin), _O_BINARY);
 #endif // _WINDOWS
 
-    if (argc < 3 || argc > 5) {
-        fprintf(stderr, "uslider %s\n", version);
-        fprintf(stderr, "Create a sliding window of text from an stdin input with $HEX[] support\n\n");
-        fprintf(stderr, "Usage: %s <min> <max> [lower upper]\n\n", argv[0]);
-        fprintf(stderr, "Arguments:\n");
-        fprintf(stderr, "  min    Minimum output substring length\n");
-        fprintf(stderr, "  max    Maximum output substring length\n");
-        fprintf(stderr, "  lower  Starting character position (requires upper)\n");
-        fprintf(stderr, "  upper  Ending character position\n\n");
-        fprintf(stderr, "Example:\n");
-        fprintf(stderr, "  cat wordlist.txt | %s 2 10\n", argv[0]);
-        return -1;
-    }
+    const char *prog = argv[0];
+    int opt;
 
-    size_t min = strtoul(argv[1], NULL, 10);
-    size_t max = strtoul(argv[2], NULL, 10);
+    while ((opt = getopt(argc, argv, "p")) != -1) {
+        if (opt == 'p') record = 1;
+        else return usage(prog);
+    }
+    argc -= optind;
+    argv += optind;
+
+    if (argc < 2 || argc > 4) return usage(prog);
+
+    min = strtoul(argv[0], NULL, 10);
+    max = strtoul(argv[1], NULL, 10);
 
     if (min < 1) {
         fprintf(stderr, "Error, min cannot be smaller than 1\n");
@@ -216,12 +347,9 @@ _setmode (_fileno (stdin), _O_BINARY);
         return -1;
     }
 
-    size_t lower = 0;
-    size_t upper = 0;
-    int enforce = 0;
-    if (argc > 3) {
-        lower = strtoul(argv[3], NULL, 10);
-        upper = strtoul(argv[4], NULL, 10);
+    if (argc > 2) {
+        lower = strtoul(argv[2], NULL, 10);
+        upper = argc > 3 ? strtoul(argv[3], NULL, 10) : 0;
 
         if (lower < 1) {
             fprintf(stderr, "Error, lower cannot be smaller than 1\n");
@@ -235,150 +363,29 @@ _setmode (_fileno (stdin), _O_BINARY);
         lower--;
     }
 
+    char *ln = NULL, *hex = NULL;
+    size_t lcap = 0, hcap = 0, n;
 
-    char line_buf[BUFSIZ + 16];
-    char hex_buf[BUFSIZ];
-    char write_buf[BUFSIZ + 1];
-    char * p;
-    size_t line_len = 0;
-    size_t line_bytes = 0;
-    uint16_t real_pos[BUFSIZ];
-    uint8_t chr_len[BUFSIZ];
-
-    memset(line_buf, 0, sizeof(line_buf));
-
-    while (fgets(line_buf, BUFSIZ, stdin) != NULL) {
-        line_len = u8strlen(line_buf);
-        line_bytes = strlen(line_buf);
-
-        p = line_buf + line_bytes - 1;
-        if (*p == '\n') {
-            *p = '\0';
-            line_len--;
-            line_bytes--;
-        }
-
-        if ((p != line_buf) && (*--p == '\r')) {
-            *p = '\0';
-            line_len--;
-            line_bytes--;
-        }
-
-        if (line_bytes > 6 && memcmp(line_buf, "$HEX[", 5) == 0) {
-            int decoded = get32(line_buf + 5, (unsigned char *)hex_buf, (int)(line_bytes - 6));
-            if (decoded > 0) {
-                memcpy(line_buf, hex_buf, decoded + 1);
-                line_bytes = (size_t)decoded;
-                line_buf[decoded] = 0;
-                line_len   = u8strlen(line_buf);
-            } else {
-                continue;
+    while ((n = readline(&ln, &lcap)) != (size_t)-1) {
+        if (n > 6 && memcmp(ln, "$HEX[", 5) == 0) {
+            if (hcap < n) hex = grow(hex, hcap = n);
+            int decoded = get32(ln + 5, (unsigned char *)hex, (int)(n - 6));
+            if (decoded <= 0) continue;
+            /* a NUL byte in the decoded text is a line break too */
+            for (char *p = hex, *e = hex + decoded, *z; ; p = z + 1) {
+                z = memchr(p, '\0', (size_t)(e - p));
+                line(p, (size_t)((z ? z : e) - p));
+                if (!z) break;
             }
+            continue;
         }
-
-        if (enforce == 0) {
-            upper = line_len;
-        } else if (line_len > upper) {
-            line_len = upper;
-        }
-
-        if (line_len == 0) continue;
-        if (min > line_len) continue;
-
-        // String has at least one UTF-8 character
-        if (line_len != line_bytes)
-        {
-
-            size_t pos_track = 0;
-            size_t char_track = 0;
-
-            for (size_t pos = 0; pos < line_bytes; pos++) {
-                char_track++;
-
-                // Either 7-bit ASCII or a UTF-8 starting byte
-                if ((line_buf[pos] & 0xc0) != 0x80) {
-                    // Store the starting position of each char
-                    real_pos[pos_track] = pos;
-                    if (pos_track != 0) {
-                        // We now know the length of the last string
-                        chr_len[pos_track - 1] = char_track;
-                    }
-
-                    // If we are the last char in the string we need to set our len
-                    if (pos == (line_bytes - 1)) {
-                        chr_len[pos_track] = 1;
-                    }
-
-                    pos_track++;
-                    char_track = 0;
-
-                // This is used to trap when the last char is UTF8 as it won't trigger
-                } else if (pos == (line_bytes - 1)) {
-                    char_track++;
-                    chr_len[pos_track-1] = char_track;
-                }
-            }
-
-            size_t offset = 0;
-            size_t chars_lost = 0;
-
-            for (size_t original_pos = lower; original_pos < line_len; original_pos++) {
-                if ((line_bytes - real_pos[original_pos]) < min) break;
-
-                memcpy(write_buf, line_buf + real_pos[original_pos], line_bytes - real_pos[original_pos]);
-                write_buf[line_bytes - real_pos[original_pos]] = '\0';
-
-                size_t end = line_len - original_pos;
-                if (end > max) {
-                    end = max;
-                }
-
-                end = (end -1) + offset;
-                size_t real_end = real_pos[end] + chr_len[end] - chars_lost;
-                size_t cur = 0;
-
-                for(cur = end; cur >= (min+offset); cur--) {
-                    write_buf[real_end] = '\0';
-                    puts(write_buf);
-                    // Find the new length (by calculating total bytes minus,
-                    // bytes of last char)
-                    real_end = real_end - chr_len[cur];
-                }
-
-                // Account for the first letter of the string
-                if(cur == (min + offset) - 1) {
-                    write_buf[real_end] = '\0';
-                    puts(write_buf);
-                }
-
-                // Account for the primary loop shift (we shift to the right,
-                // so we lose the first char)
-                chars_lost += chr_len[offset];
-
-                // As we shift the map changes so we use the offset to get
-                // the correct position
-                offset++;
-            }
-
-        } else {
-
-            // String is 7-bit ASCII
-            for (size_t pos = lower; pos < line_len; pos++) {
-                if ((line_len - pos) < min) break;
-                memcpy(write_buf, line_buf + pos, line_len - pos);
-                write_buf[line_len - pos] = '\0';
-
-                size_t end = line_len - pos;
-                if (end > max) {
-                    end = max;
-                }
-
-                for(size_t cur = end; cur >= min; cur--) {
-                    write_buf[cur] = '\0';
-                    puts(write_buf);
-                }
-            }
-
-        }
+        line(ln, n);
     }
+    if (record) windows(rec, rlen);
+    flush_out();
+    if (fflush(stdout) || ferror(stdout)) {
+        perror("Error writing output");
+        return 1;
+    }
+    return 0;
 }
