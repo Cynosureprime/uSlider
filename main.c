@@ -13,7 +13,7 @@
 
 #endif
 
-static char *version = "1.3";
+static char *version = "1.4";
 
 /* Nibble lookup: 0-9->0-9, a-f/A-F->10-15, else 16 (invalid) */
 static const unsigned char trhex[256] = {

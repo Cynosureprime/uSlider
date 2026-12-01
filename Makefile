@@ -1,4 +1,4 @@
-VERSION=1.3
+VERSION=1.4
 
 CC      ?= gcc
 CC_WIN  ?= x86_64-w64-mingw32-gcc
