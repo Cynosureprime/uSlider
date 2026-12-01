@@ -233,7 +233,7 @@ static void windows(const char *s, size_t bytes)
 static char ibuf[1 << 16];     /* input, read in blocks */
 static size_t ipos, ilen;
 
-/* Read one line of any length into *b, without NUL bytes, without its \n or a \r before it,
+/* Read one line of any length into *b, without its end (\n or a NUL byte) or a \r before it,
    followed by 16 zero bytes for get32. Returns its length, or (size_t)-1 at EOF */
 static size_t readline(char **b, size_t *cap)
 {
@@ -253,6 +253,8 @@ static size_t readline(char **b, size_t *cap)
         }
         got = 1;
         char *nl = memchr(ibuf + ipos, '\n', ilen - ipos);
+        char *z = memchr(ibuf + ipos, '\0', (nl ? (size_t)(nl - ibuf) : ilen) - ipos);
+        if (z) nl = z;              /* a NUL byte is read as a line break */
         size_t k = (nl ? (size_t)(nl - ibuf) : ilen) - ipos;
         if (*cap < n + k + 17) *b = grow(*b, *cap = (n + k + 17) * 2);
         memcpy(*b + n, ibuf + ipos, k);
@@ -264,16 +266,35 @@ static size_t readline(char **b, size_t *cap)
         }
     }
     if (!got) return (size_t)-1;
-    char *z = memchr(*b, '\0', n);     /* NUL bytes are dropped */
-    if (z) {
-        size_t j = (size_t)(z - *b);
-        for (size_t i = j; i < n; i++)
-            if ((*b)[i]) (*b)[j++] = (*b)[i];
-        n = j;
-    }
     if (n && (*b)[n - 1] == '\r') n--;
     memset(*b + n, 0, 17);
     return n;
+}
+
+static int record;             /* -p */
+static char *rec;              /* the record being joined */
+static size_t rcap, rlen;
+
+/* One input line: its windows, or (-p) part of the record, where a blank line ends the record */
+static void line(const char *s, size_t n)
+{
+    size_t a;
+
+    if (!record) {
+        windows(s, n);
+        return;
+    }
+    for (a = 0; a < n && (s[a] == ' ' || s[a] == '\t'); a++) ;
+    while (n > a && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
+    if (a == n) {
+        windows(rec, rlen);
+        rlen = 0;
+        return;
+    }
+    if (rcap < rlen + 1 + n - a) rec = grow(rec, rcap = (rlen + 1 + n - a) * 2);
+    if (rlen) rec[rlen++] = ' ';
+    memcpy(rec + rlen, s + a, n - a);
+    rlen += n - a;
 }
 
 static int usage(const char *prog)
@@ -289,6 +310,7 @@ static int usage(const char *prog)
     fprintf(stderr, "  max    Maximum output substring length\n");
     fprintf(stderr, "  lower  Starting character position (1-based)\n");
     fprintf(stderr, "  upper  Ending character position; without it, no upper limit\n\n");
+    fprintf(stderr, "A NUL byte is read as a line break.\n\n");
     fprintf(stderr, "Example:\n");
     fprintf(stderr, "  cat wordlist.txt | %s 2 10\n", prog);
     return -1;
@@ -301,7 +323,7 @@ _setmode (_fileno (stdin), _O_BINARY);
 #endif // _WINDOWS
 
     const char *prog = argv[0];
-    int record = 0, opt;
+    int opt;
 
     while ((opt = getopt(argc, argv, "p")) != -1) {
         if (opt == 'p') record = 1;
@@ -341,34 +363,29 @@ _setmode (_fileno (stdin), _O_BINARY);
         lower--;
     }
 
-    char *ln = NULL, *rec = NULL, *hex = NULL;
-    size_t lcap = 0, rcap = 0, hcap = 0, rlen = 0, n, a;
+    char *ln = NULL, *hex = NULL;
+    size_t lcap = 0, hcap = 0, n;
 
     while ((n = readline(&ln, &lcap)) != (size_t)-1) {
         if (n > 6 && memcmp(ln, "$HEX[", 5) == 0) {
             if (hcap < n) hex = grow(hex, hcap = n);
             int decoded = get32(ln + 5, (unsigned char *)hex, (int)(n - 6));
             if (decoded <= 0) continue;
-            memcpy(ln, hex, decoded);
-            n = (size_t)decoded;
-        }
-        if (!record) {
-            windows(ln, n);
+            /* a NUL byte in the decoded text is a line break too */
+            for (char *p = hex, *e = hex + decoded, *z; ; p = z + 1) {
+                z = memchr(p, '\0', (size_t)(e - p));
+                line(p, (size_t)((z ? z : e) - p));
+                if (!z) break;
+            }
             continue;
         }
-        for (a = 0; a < n && (ln[a] == ' ' || ln[a] == '\t'); a++) ;
-        while (n > a && (ln[n - 1] == ' ' || ln[n - 1] == '\t')) n--;
-        if (a == n) {               /* blank line ends the record */
-            windows(rec, rlen);
-            rlen = 0;
-            continue;
-        }
-        if (rcap < rlen + 1 + n - a) rec = grow(rec, rcap = (rlen + 1 + n - a) * 2);
-        if (rlen) rec[rlen++] = ' ';
-        memcpy(rec + rlen, ln + a, n - a);
-        rlen += n - a;
+        line(ln, n);
     }
     if (record) windows(rec, rlen);
     flush_out();
+    if (fflush(stdout) || ferror(stdout)) {
+        perror("Error writing output");
+        return 1;
+    }
     return 0;
 }

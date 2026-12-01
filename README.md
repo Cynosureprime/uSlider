@@ -19,8 +19,8 @@ win: type file | uslider [-p] <min> <max> [lower] [upper]
 | `lower` | (Optional) Starting character position (1-based) |
 | `upper` | (Optional) Ending character position; without it, no upper limit |
 
-Lines can be of any length, and are never cut. NUL bytes are dropped, so the
-text on either side of one is joined.
+Lines can be of any length, and are never cut. A NUL byte is read as a line
+break, so a window never contains one.
 
 ## Example
 
